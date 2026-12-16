@@ -1,0 +1,10 @@
+name: tide-planning
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - spyder>=6.1,<6.2
+  - spyder-kernels>=3.1,<3.2
+  - matplotlib>=3.8
+  - timezonefinder>=6.5
+  - tzdata

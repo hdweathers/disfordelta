@@ -4,6 +4,24 @@ Python tool that plots NOAA tide predictions for a location and date range. The 
 
 ## Setup
 
+### Anaconda and Spyder
+
+```bash
+conda env create -f environment.yml
+conda activate tide-planning
+spyder
+```
+
+In Spyder, open `tide_plot.py` and set the run arguments under **Run > Configuration per file**:
+
+```text
+--lat 32.7157 --lon -117.1611 --start 2026-12-16 --end 2026-12-18 --show
+```
+
+To use an existing Spyder install instead, choose this environment as the interpreter in **Tools > Preferences > Python interpreter**. The environment includes `spyder-kernels` for that.
+
+### pip
+
 ```bash
 pip install -r requirements.txt
 ```
