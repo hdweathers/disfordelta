@@ -30,6 +30,14 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from timezonefinder import TimezoneFinder
 
+# Spyder: edit these values, then run this file. Command-line arguments override them.
+SPYDER_LAT = 32.7157
+SPYDER_LON = -117.1611
+SPYDER_START = "2026-12-16"
+SPYDER_END = "2026-12-18"
+SPYDER_UNITS = "english"  # english = feet, metric = meters
+SPYDER_OUTPUT = "tide_plot.png"
+
 NOAA_STATIONS_URL = (
     "https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/stations.json"
     "?type=tidepredictions"
@@ -703,8 +711,60 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def plot_tide(
+    lat: float,
+    lon: float,
+    start: str,
+    end: str,
+    *,
+    units: str = "english",
+    output: str | Path | None = "tide_plot.png",
+    show: bool = True,
+) -> str:
+    """Plot tides from the Spyder console.
+
+    Example:
+        plot_tide(32.7157, -117.1611, "2026-12-16", "2026-12-18")
+    """
+    summary = build_plot(
+        lat,
+        lon,
+        parse_iso_date(start),
+        parse_iso_date(end),
+        units=units,
+        output=None if output is None else Path(output),
+        show=show,
+    )
+    print(summary)
+    return summary
+
+
+def run_spyder_inputs() -> int:
+    print(
+        "Running with the values at the top of tide_plot.py: "
+        f"lat={SPYDER_LAT}, lon={SPYDER_LON}, start={SPYDER_START}, end={SPYDER_END}"
+    )
+    try:
+        plot_tide(
+            SPYDER_LAT,
+            SPYDER_LON,
+            SPYDER_START,
+            SPYDER_END,
+            units=SPYDER_UNITS,
+            output=SPYDER_OUTPUT,
+            show=True,
+        )
+    except TidePlotError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = parse_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if not raw:
+        return run_spyder_inputs()
+    args = parse_args(raw)
     if args.no_save and not args.show:
         print("Nothing to do: pass --show when using --no-save", file=sys.stderr)
         return 2

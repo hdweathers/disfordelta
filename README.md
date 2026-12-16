@@ -12,10 +12,17 @@ conda activate tide-planning
 spyder
 ```
 
-In Spyder, open `tide_plot.py` and set the run arguments under **Run > Configuration per file**:
+In Spyder, open `tide_plot.py`, edit the `SPYDER_LAT`, `SPYDER_LON`, `SPYDER_START`, and `SPYDER_END` values near the top of the file, and run the file with F5.
 
-```text
---lat 32.7157 --lon -117.1611 --start 2026-12-16 --end 2026-12-18 --show
+The IPython console expects Python, not a shell command. These both work there:
+
+```python
+%run tide_plot.py --lat 32.7157 --lon -117.1611 --start 2026-12-16 --end 2026-12-18 --show
+```
+
+```python
+from tide_plot import plot_tide
+plot_tide(32.7157, -117.1611, "2026-12-16", "2026-12-18")
 ```
 
 To use an existing Spyder install instead, choose this environment as the interpreter in **Tools > Preferences > Python interpreter**. The environment includes `spyder-kernels` for that.
