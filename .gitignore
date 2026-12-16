@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 .venv/
 tide_plot.png
+.sun_cache.json

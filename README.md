@@ -53,7 +53,7 @@ That writes `tide_plot.png` and prints the station, timezone, and each day's sun
 
 - Tide predictions come from the nearest NOAA CO-OPS tide-prediction station. Harmonic stations are plotted from NOAA's 6-minute predictions (hourly when the range is longer than 31 days). Subordinate stations publish only high and low tides, so the line is a cosine curve through those NOAA highs and lows, and the highs and lows are marked.
 - Heights are relative to MLLW.
-- Sunrise and sunset are fetched for the requested coordinates. Daylight is sunrise to sunset. Night is sunset to the next sunrise.
+- Sunrise and sunset are fetched for the requested coordinates, one day at a time, and saved in `.sun_cache.json` so a repeat run does not hit the sunrise service again. If that service is rate limited, the plot uses a local sunrise and sunset calculation. Daylight is sunrise to sunset. Night is sunset to the next sunrise.
 - The clock is the IANA timezone of the latitude and longitude, including daylight saving time.
 
 NOAA tide predictions cover United States coastal stations. A location far inland still uses the nearest station, and the plot notes that distance.

@@ -6,6 +6,7 @@ from tide_plot import (
     Station,
     SunDay,
     TidePoint,
+    calculate_sun_day,
     daylight_spans,
     haversine_km,
     interpolate_high_low,
@@ -78,6 +79,14 @@ class TidePlotTests(unittest.TestCase):
         spans = daylight_spans(start, end, sun, tz)
         self.assertEqual(len(spans), 1)
         self.assertEqual(spans[0].kind, "night")
+
+    def test_calculated_sunrise_matches_san_diego_morning(self):
+        sun = calculate_sun_day(32.7157, -117.1611, date(2026, 12, 16), TZ)
+        self.assertEqual(sun.condition, "daylight")
+        self.assertIsNotNone(sun.sunrise)
+        self.assertIsNotNone(sun.sunset)
+        self.assertLess(abs((sun.sunrise.hour * 60 + sun.sunrise.minute) - (6 * 60 + 44)), 3)
+        self.assertLess(abs((sun.sunset.hour * 60 + sun.sunset.minute) - (16 * 60 + 44)), 3)
 
     def test_high_low_interpolation_hits_the_extremes(self):
         extremes = [

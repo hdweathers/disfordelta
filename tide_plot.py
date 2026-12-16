@@ -14,13 +14,14 @@ import argparse
 import json
 import math
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Iterable, Sequence
 from zoneinfo import ZoneInfo
 
@@ -45,6 +46,13 @@ NOAA_STATIONS_URL = (
 NOAA_PREDICTIONS_URL = "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter"
 SUNRISE_SUNSET_URL = "https://api.sunrise-sunset.org/json"
 USER_AGENT = "tide-daylight-plot/1.0 (python; NOAA CO-OPS predictions)"
+# The sunrise service allows 5 requests per second. Stay under that and reuse
+# earlier answers so a second Spyder run does not get rate limited.
+SUN_REQUEST_INTERVAL = 0.25
+SUN_CACHE_PATH = Path(__file__).with_name(".sun_cache.json")
+_sun_lock = Lock()
+_sun_last_request = 0.0
+_sun_cache: dict[str, dict] | None = None
 EARTH_RADIUS_KM = 6371.0088
 # NOAA caps one predictions request. Stay inside those caps when chunking.
 INTERVAL_LIMITS = {
@@ -343,21 +351,159 @@ def _parse_sun_stamp(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value)
 
 
-def fetch_sun_day(lat: float, lon: float, day: date, tz: ZoneInfo) -> SunDay:
-    # tzid makes `date` the local civil date at the requested location.
-    query = urllib.parse.urlencode(
-        {
-            "lat": f"{lat:.6f}",
-            "lng": f"{lon:.6f}",
-            "date": day.isoformat(),
-            "formatted": 0,
-            "tzid": str(tz),
-        }
+def _sun_cache_key(lat: float, lon: float, day: date, tz: ZoneInfo) -> str:
+    return f"{lat:.5f},{lon:.5f},{day.isoformat()},{tz.key}"
+
+
+def _load_sun_cache() -> dict[str, dict]:
+    global _sun_cache
+    if _sun_cache is not None:
+        return _sun_cache
+    if SUN_CACHE_PATH.exists():
+        try:
+            loaded = json.loads(SUN_CACHE_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded = {}
+        _sun_cache = loaded if isinstance(loaded, dict) else {}
+    else:
+        _sun_cache = {}
+    return _sun_cache
+
+
+def _store_sun_cache(key: str, payload: dict) -> None:
+    cache = _load_sun_cache()
+    cache[key] = payload
+    try:
+        SUN_CACHE_PATH.write_text(json.dumps(cache), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _wait_for_sun_slot() -> None:
+    global _sun_last_request
+    with _sun_lock:
+        wait = SUN_REQUEST_INTERVAL - (time.monotonic() - _sun_last_request)
+        if wait > 0:
+            time.sleep(wait)
+        _sun_last_request = time.monotonic()
+
+
+def _fetch_sun_json(url: str) -> dict:
+    delay = 1.0
+    last_error: Exception | None = None
+    for attempt in range(6):
+        _wait_for_sun_slot()
+        try:
+            data = fetch_json(url)
+        except TidePlotError as exc:
+            last_error = exc
+            if "Request failed (429)" not in str(exc) or attempt == 5:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 8.0)
+            continue
+        if data.get("status") == "RATE_LIMITED":
+            last_error = TidePlotError(data.get("message") or "Sunrise service rate limited")
+            if attempt == 5:
+                break
+            time.sleep(delay)
+            delay = min(delay * 2, 8.0)
+            continue
+        return data
+    raise TidePlotError(str(last_error) if last_error else "Sunrise service rate limited")
+
+
+def _julian_day(day: date) -> float:
+    year, month, dom = day.year, day.month, day.day
+    if month <= 2:
+        year -= 1
+        month += 12
+    century = year // 100
+    correction = 2 - century + century // 4
+    return int(365.25 * (year + 4716)) + int(30.6001 * (month + 1)) + dom + correction - 1524.5
+
+
+def _sun_event_utc(lat: float, lon: float, day: date, sunrise: bool) -> datetime | None:
+    """Return sunrise or sunset in UTC, or None during polar day or polar night."""
+    julian = _julian_day(day)
+    century = (julian - 2451545.0) / 36525.0
+    geom_mean_long = (280.46646 + century * (36000.76983 + century * 0.0003032)) % 360
+    geom_mean_anom = 357.52911 + century * (35999.05029 - 0.0001537 * century)
+    eccent = 0.016708634 - century * (0.000042037 + 0.0000001267 * century)
+    sun_eq = (
+        math.sin(math.radians(geom_mean_anom)) * (1.914602 - century * (0.004817 + 0.000014 * century))
+        + math.sin(math.radians(2 * geom_mean_anom)) * (0.019993 - 0.000101 * century)
+        + math.sin(math.radians(3 * geom_mean_anom)) * 0.000289
     )
-    data = fetch_json(f"{SUNRISE_SUNSET_URL}?{query}")
-    if data.get("status") != "OK":
-        raise TidePlotError(f"Sunrise/sunset lookup failed for {day}: {data.get('status')}")
-    results = data.get("results") or {}
+    sun_true_long = geom_mean_long + sun_eq
+    omega = 125.04 - 1934.136 * century
+    sun_app_long = sun_true_long - 0.00569 - 0.00478 * math.sin(math.radians(omega))
+    mean_obliq = 23 + (26 + (21.448 - century * (46.815 + century * (0.00059 - century * 0.001813))) / 60) / 60
+    obliq_corr = mean_obliq + 0.00256 * math.cos(math.radians(omega))
+    decl = math.degrees(math.asin(math.sin(math.radians(obliq_corr)) * math.sin(math.radians(sun_app_long))))
+    var_y = math.tan(math.radians(obliq_corr / 2)) ** 2
+    eq_time = 4 * math.degrees(
+        var_y * math.sin(2 * math.radians(geom_mean_long))
+        - 2 * eccent * math.sin(math.radians(geom_mean_anom))
+        + 4 * eccent * var_y * math.sin(math.radians(geom_mean_anom)) * math.cos(2 * math.radians(geom_mean_long))
+        - 0.5 * var_y * var_y * math.sin(4 * math.radians(geom_mean_long))
+        - 1.25 * eccent * eccent * math.sin(2 * math.radians(geom_mean_anom))
+    )
+    cosine = (
+        math.cos(math.radians(90.833)) / (math.cos(math.radians(lat)) * math.cos(math.radians(decl)))
+        - math.tan(math.radians(lat)) * math.tan(math.radians(decl))
+    )
+    if cosine > 1 or cosine < -1:
+        return None
+    hour_angle = math.degrees(math.acos(cosine))
+    if not sunrise:
+        hour_angle = -hour_angle
+    minutes = 720 - 4 * (lon + hour_angle) - eq_time
+    seconds = int(round(minutes * 60))
+    midnight = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    return midnight + timedelta(seconds=seconds)
+
+
+def _sun_hour_cosine(lat: float, day: date) -> float:
+    julian = _julian_day(day)
+    century = (julian - 2451545.0) / 36525.0
+    geom_mean_long = (280.46646 + century * (36000.76983 + century * 0.0003032)) % 360
+    geom_mean_anom = 357.52911 + century * (35999.05029 - 0.0001537 * century)
+    sun_eq = (
+        math.sin(math.radians(geom_mean_anom)) * (1.914602 - century * (0.004817 + 0.000014 * century))
+        + math.sin(math.radians(2 * geom_mean_anom)) * (0.019993 - 0.000101 * century)
+        + math.sin(math.radians(3 * geom_mean_anom)) * 0.000289
+    )
+    sun_true_long = geom_mean_long + sun_eq
+    omega = 125.04 - 1934.136 * century
+    sun_app_long = sun_true_long - 0.00569 - 0.00478 * math.sin(math.radians(omega))
+    mean_obliq = 23 + (26 + (21.448 - century * (46.815 + century * (0.00059 - century * 0.001813))) / 60) / 60
+    obliq_corr = mean_obliq + 0.00256 * math.cos(math.radians(omega))
+    decl = math.degrees(math.asin(math.sin(math.radians(obliq_corr)) * math.sin(math.radians(sun_app_long))))
+    return (
+        math.cos(math.radians(90.833)) / (math.cos(math.radians(lat)) * math.cos(math.radians(decl)))
+        - math.tan(math.radians(lat)) * math.tan(math.radians(decl))
+    )
+
+
+def calculate_sun_day(lat: float, lon: float, day: date, tz: ZoneInfo) -> SunDay:
+    """Estimate sunrise and sunset when the online service is unavailable."""
+    cosine = _sun_hour_cosine(lat, day)
+    if cosine > 1:
+        return SunDay(day=day, sunrise=None, sunset=None, condition="polar_night")
+    if cosine < -1:
+        return SunDay(day=day, sunrise=None, sunset=None, condition="polar_day")
+    sunrise = _sun_event_utc(lat, lon, day, sunrise=True)
+    sunset = _sun_event_utc(lat, lon, day, sunrise=False)
+    if sunrise is not None:
+        sunrise = sunrise.astimezone(tz)
+    if sunset is not None:
+        sunset = sunset.astimezone(tz)
+    return SunDay(day=day, sunrise=sunrise, sunset=sunset, condition="daylight")
+
+
+def _sun_day_from_payload(day: date, payload: dict, tz: ZoneInfo) -> SunDay:
+    results = payload.get("results") or payload
     day_length = results.get("day_length")
     try:
         length = int(day_length)
@@ -378,10 +524,35 @@ def fetch_sun_day(lat: float, lon: float, day: date, tz: ZoneInfo) -> SunDay:
     if length >= 86400 or (sunrise is None and sunset is None):
         return SunDay(day=day, sunrise=None, sunset=None, condition="polar_day")
     if sunrise is None or sunset is None:
-        # One event missing is treated as the matching polar condition.
         condition = "polar_day" if sunrise is None else "polar_night"
         return SunDay(day=day, sunrise=sunrise, sunset=sunset, condition=condition)
     return SunDay(day=day, sunrise=sunrise, sunset=sunset, condition="daylight")
+
+
+def fetch_sun_day(lat: float, lon: float, day: date, tz: ZoneInfo) -> SunDay:
+    key = _sun_cache_key(lat, lon, day, tz)
+    cached = _load_sun_cache().get(key)
+    if isinstance(cached, dict) and cached.get("status") == "OK":
+        return _sun_day_from_payload(day, cached, tz)
+
+    # tzid makes `date` the local civil date at the requested location.
+    query = urllib.parse.urlencode(
+        {
+            "lat": f"{lat:.6f}",
+            "lng": f"{lon:.6f}",
+            "date": day.isoformat(),
+            "formatted": 0,
+            "tzid": str(tz),
+        }
+    )
+    try:
+        data = _fetch_sun_json(f"{SUNRISE_SUNSET_URL}?{query}")
+    except TidePlotError:
+        return calculate_sun_day(lat, lon, day, tz)
+    if data.get("status") != "OK":
+        raise TidePlotError(f"Sunrise/sunset lookup failed for {day}: {data.get('status')}")
+    _store_sun_cache(key, data)
+    return _sun_day_from_payload(day, data, tz)
 
 
 def fetch_sun_days(lat: float, lon: float, start: date, end: date, tz: ZoneInfo) -> list[SunDay]:
@@ -390,9 +561,7 @@ def fetch_sun_days(lat: float, lon: float, start: date, end: date, tz: ZoneInfo)
     while cursor <= end:
         days.append(cursor)
         cursor += timedelta(days=1)
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        fetched = list(pool.map(lambda day: fetch_sun_day(lat, lon, day, tz), days))
-    return fetched
+    return [fetch_sun_day(lat, lon, day, tz) for day in days]
 
 
 def _condition_at(moment: datetime, sun_days: Sequence[SunDay], tz: ZoneInfo) -> str:
